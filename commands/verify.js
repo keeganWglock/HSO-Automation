@@ -21,7 +21,7 @@ const CONFIG = {
 
   // "Change Account": if you have a Dock PID, each click creates a personal Dock verification
   // link for that user. Otherwise it falls back to the static link below (leave one of them set).
-  dockPid: 'PID-fb1a314dea88af1d', // e.g. 'pid-yourapp' (a PID owned by your Dock API key)
+  dockPid: 'PID-PCqdhWih', // e.g. 'pid-yourapp' (a PID owned by your Dock API key)
   changeAccountUrl: '', // e.g. the Dock verification page your server uses
 };
 
