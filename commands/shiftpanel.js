@@ -154,23 +154,64 @@ export async function handleShiftPanelInteraction(interaction) {
       if (config.requiredManageRoleID && !interaction.member.permissions?.has(PermissionFlagsBits.Administrator) && !interaction.member.permissions?.has(PermissionFlagsBits.ManageGuild) && !interaction.member.roles?.cache?.has(config.requiredManageRoleID)) {
         return interaction.reply({ content: 'You do not have permission to manage shifts.', flags: MessageFlags.Ephemeral });
       }
+
       const db = readDb(interaction.guildId);
-      const profile = db[interaction.user.id] ?? { totalShiftTime: 0, totalBreakTime: 0, currentStatus: 'OFFLINE', recentShifts: [], lastShiftEnded: null, currentShiftStart: null, currentBreakStart: null, sessionStart: null, sessionSeconds: 0 };
+      const profile = db[interaction.user.id] ?? {
+        totalShiftTime: 0,
+        totalBreakTime: 0,
+        currentStatus: 'OFFLINE',
+        recentShifts: [],
+        lastShiftEnded: null,
+        currentShiftStart: null,
+        currentBreakStart: null,
+        sessionStart: null,
+        sessionSeconds: 0,
+      };
+
       const now = Date.now();
-      const liveShiftSeconds = (Number(profile.totalShiftTime) || 0) + (profile.currentStatus === 'ONLINE' && profile.currentShiftStart ? Math.max(0, Math.floor((now - profile.currentShiftStart) / 1000)) : 0);
-      const liveBreakSeconds = (Number(profile.totalBreakTime) || 0) + (profile.currentStatus === 'BREAK' && profile.currentBreakStart ? Math.max(0, Math.floor((now - profile.currentBreakStart) / 1000)) : 0);
+      const liveShiftSeconds = (Number(profile.totalShiftTime) || 0) +
+        (profile.currentStatus === 'ONLINE' && profile.currentShiftStart
+          ? Math.max(0, Math.floor((now - profile.currentShiftStart) / 1000))
+          : 0);
+      const liveBreakSeconds = (Number(profile.totalBreakTime) || 0) +
+        (profile.currentStatus === 'BREAK' && profile.currentBreakStart
+          ? Math.max(0, Math.floor((now - profile.currentBreakStart) / 1000))
+          : 0);
+
+      const statusText = profile.currentStatus === 'OFFLINE'
+        ? 'Not currently on shift'
+        : profile.currentStatus === 'BREAK'
+          ? 'Currently on break'
+          : 'Currently on shift';
+
       const container = new ContainerBuilder()
         .addTextDisplayComponents(new TextDisplayBuilder().setContent('## Shift Manage'))
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`Status: ${profile.currentStatus}\nTotal Shift Time: ${duration(liveShiftSeconds)}\nTotal Break Time: ${duration(liveBreakSeconds)}\nRecent Shifts: ${profile.recentShifts?.length ? '\n' + profile.recentShifts.join('\n') : 'None'}`));
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`**Status**\n${statusText}`))
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`**Shift Time**\n${duration(liveShiftSeconds)}\n\n**Break Time**\n${duration(liveBreakSeconds)}`))
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(
+          `**Recent Shifts**\n${profile.recentShifts?.length ? profile.recentShifts.join('\n') : 'No recent shifts'}`,
+        ))
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small));
+
       const row = new ActionRowBuilder();
-      if (profile.currentStatus === 'OFFLINE') row.addComponents(new ButtonBuilder().setCustomId(`startshift_${interaction.user.id}`).setLabel('Start Shift').setStyle(ButtonStyle.Secondary));
-      if (profile.currentStatus === 'ONLINE') row.addComponents(
-        new ButtonBuilder().setCustomId(`endshift_${interaction.user.id}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId(`startbreak_${interaction.user.id}`).setLabel('Go on Break').setStyle(ButtonStyle.Secondary));
-      if (profile.currentStatus === 'BREAK') row.addComponents(
-        new ButtonBuilder().setCustomId(`endshift_${interaction.user.id}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId(`endbreak_${interaction.user.id}`).setLabel('End Break').setStyle(ButtonStyle.Secondary));
+      if (profile.currentStatus === 'OFFLINE') {
+        row.addComponents(new ButtonBuilder().setCustomId(`startshift_${interaction.user.id}`).setLabel('Start Shift').setStyle(ButtonStyle.Secondary));
+      } else if (profile.currentStatus === 'ONLINE') {
+        row.addComponents(
+          new ButtonBuilder().setCustomId(`endshift_${interaction.user.id}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId(`startbreak_${interaction.user.id}`).setLabel('Start Break').setStyle(ButtonStyle.Secondary),
+        );
+      } else {
+        row.addComponents(
+          new ButtonBuilder().setCustomId(`endshift_${interaction.user.id}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId(`endbreak_${interaction.user.id}`).setLabel('End Break').setStyle(ButtonStyle.Secondary),
+        );
+      }
       container.addActionRowComponents(row);
+
       return interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
     }
     if (interaction.customId === 'shiftpanel:leaderboard') return leaderboard(interaction);

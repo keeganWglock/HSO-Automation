@@ -357,27 +357,21 @@ export async function handleButton(interaction) {
     return ephemeral('You no longer retain the required role to manipulate shifts.');
   }
 
-  // Read -> change -> write happens with no awaits in between, so two people clicking
-  // at the same moment can never overwrite each other's data.
+  try {
+    await interaction.deferUpdate();
+  } catch (error) {
+    if (error?.code === 40060) return;
+    throw error;
+  }
+
   const db = readDatabase(interaction.guildId);
   const profile = getProfile(db, userId);
   const result = applyAction(profile, action, Date.now());
-  if (result) {
-    writeDatabase(interaction.guildId, db);
-    await refreshShiftPanel(interaction.client, interaction.guildId);
-  }
+  if (result) writeDatabase(interaction.guildId, db);
 
   const dashboard = compileDashboard(profile, userId);
-  try {
-    if (!interaction.replied && !interaction.deferred) {
-      await interaction.update(dashboard);
-    } else {
-      await interaction.editReply(dashboard);
-    }
-  } catch (error) {
-    if (error?.code !== 40060) throw error;
-  }
-  if (!result) return; // stale button - the dashboard was just refreshed
+  await interaction.editReply(dashboard);
+  if (result) await refreshShiftPanel(interaction.client, interaction.guildId);
 
   if (config.onDutyRoleID) {
     try {
@@ -393,214 +387,4 @@ export async function handleButton(interaction) {
 // ---------------------------------------------------------------------------
 // Slash command
 // ---------------------------------------------------------------------------
-export default {
-  data: new SlashCommandBuilder()
-    .setName('shift')
-    .setDescription('Complete shift tracking system suite.')
-    .setContexts(InteractionContextType.Guild)
-    .addSubcommand((sub) =>
-      sub.setName('manage').setDescription('Open your interactive personal shift command dashboard.'),
-    )
-    .addSubcommand((sub) =>
-      sub.setName('active').setDescription('Scan all personnel currently clocked into their duty shifts.'),
-    )
-    .addSubcommand((sub) =>
-      sub.setName('leaderboard').setDescription('View current department duty quotas and activity waves.'),
-    )
-    .addSubcommand((sub) =>
-      sub
-        .setName('admin')
-        .setDescription('Administrative management for roster duty files.')
-        .addStringOption((opt) =>
-          opt
-            .setName('action')
-            .setDescription('Action to perform')
-            .setRequired(true)
-            .addChoices({ name: 'wipe', value: 'wipe' }, { name: 'manage', value: 'manage' }),
-        )
-        .addStringOption((opt) =>
-          opt
-            .setName('type')
-            .setDescription('Pick modification type if managing.')
-            .setRequired(false)
-            .addChoices({ name: 'add time', value: 'add' }, { name: 'remove time', value: 'remove' }),
-        )
-        .addUserOption((opt) => opt.setName('target').setDescription('Roster member target profile').setRequired(false))
-        .addIntegerOption((opt) =>
-          opt.setName('hours').setDescription('Amount of hours to shift').setRequired(false).setMinValue(0),
-        )
-        .addIntegerOption((opt) =>
-          opt.setName('minutes').setDescription('Amount of minutes to shift').setRequired(false).setMinValue(0),
-        ),
-    ),
-
-  async execute(interaction) {
-    const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
-
-    if (!interaction.inGuild()) return ephemeral('This command can only be used in a server.');
-    await refreshMemberRoleCache(interaction.guild, interaction.user.id);
-    const guildId = interaction.guildId;
-    const config = getGuildConfig(guildId);
-    if (!config) {
-      return ephemeral('This server is not registered in config/serversConfig.json (or the file could not be read).');
-    }
-
-    const subcommand = interaction.options.getSubcommand();
-
-    // /shift manage
-    if (subcommand === 'manage') {
-      if (!hasRequiredRoleOrPermission(interaction.member, config.requiredManageRoleID)) {
-        return ephemeral('You lack the required management role permission tier to run this command.');
-      }
-      const db = readDatabase(guildId);
-      const profile = getProfile(db, interaction.user.id);
-      writeDatabase(guildId, db);
-      return interaction.reply(compileDashboard(profile, interaction.user.id));
-    }
-
-    // /shift active
-    if (subcommand === 'active') {
-      const db = readDatabase(guildId);
-      const now = Date.now();
-      const lines = [];
-
-      for (const userId of Object.keys(db)) {
-        const profile = getProfile(db, userId);
-        if (profile.currentStatus !== 'ONLINE' && profile.currentStatus !== 'BREAK') continue;
-        let sessionSeconds = profile.sessionSeconds;
-        if (profile.currentStatus === 'ONLINE' && profile.currentShiftStart) {
-          sessionSeconds += secondsBetween(profile.currentShiftStart, now);
-        }
-        lines.push(`<@${userId}> - Status: \`${profile.currentStatus}\` | Duration: \`${formatDuration(sessionSeconds)}\``);
-      }
-
-      if (lines.length === 0) {
-        return interaction.reply({ content: 'No personnel are currently on active shift duties in this server.' });
-      }
-
-      let description = lines.join('\n');
-      if (description.length > 4000) description = `${description.slice(0, 3990)}\n…`;
-
-      const activeEmbed = new EmbedBuilder()
-        .setTitle('Active Personnel Shift Log')
-        .setDescription(description)
-        .setColor('#0099ff')
-        .setTimestamp();
-      return interaction.reply({ embeds: [activeEmbed], allowedMentions: { parse: [] } });
-    }
-
-    // /shift leaderboard
-    if (subcommand === 'leaderboard') {
-      await interaction.deferReply();
-
-      let members;
-      try {
-        await interaction.guild.members.fetch().catch(() => null); // fill the cache; falls back to what we have
-        const role = await interaction.guild.roles.fetch(config.leaderboardRoleID);
-        members = role ? [...role.members.values()] : [];
-      } catch (error) {
-        console.error('[SHIFT] Leaderboard role lookup failed:', error);
-        return interaction.editReply({ content: 'Failed to read the configured tracking role.' });
-      }
-
-      if (members.length === 0) {
-        return interaction.editReply({ content: 'No members inside this server possess the tracking configuration role.' });
-      }
-
-      const db = readDatabase(guildId);
-      const rows = members.map((member) => {
-        const totalSeconds = db[member.id]?.totalShiftTime ?? 0;
-        let requiredSeconds = 0;
-        for (const [roleId, quotaSeconds] of Object.entries(config.quotas ?? {})) {
-          if (member.roles.cache.has(roleId)) {
-            requiredSeconds = quotaSeconds;
-            break;
-          }
-        }
-        return { id: member.id, totalSeconds, requiredSeconds };
-      });
-      rows.sort((a, b) => b.totalSeconds - a.totalSeconds);
-
-      const lines = [];
-      let length = 0;
-      let shown = 0;
-      for (let index = 0; index < rows.length; index++) {
-        const row = rows[index];
-        const duration = formatDuration(row.totalSeconds);
-        const marker = row.requiredSeconds
-          ? (row.totalSeconds >= row.requiredSeconds ? '✅' : '❌')
-          : '•';
-        const line = `${index + 1}. ${marker} <@${row.id}> - ${duration}`;
-        if (length + line.length + 1 > 3900) break;
-        lines.push(line);
-        length += line.length + 1;
-        shown += 1;
-      }
-      if (shown < rows.length) lines.push(`…and ${rows.length - shown} more`);
-
-      const lbEmbed = new EmbedBuilder()
-        .setTitle('Leaderboard: Activity Quotas')
-        .setDescription(lines.join('\n'))
-        .setColor('#ffcc00')
-        .setFooter({ text: 'HCSO Automations' })
-        .setTimestamp();
-      return interaction.editReply({ embeds: [lbEmbed], allowedMentions: { parse: [] } });
-    }
-
-    // /shift admin
-    if (subcommand === 'admin') {
-      if (!hasRequiredRoleOrPermission(interaction.member, config.requiredAdminRoleID)) {
-        return ephemeral('You lack the administrative role security tier parameters.');
-      }
-
-      const actionType = interaction.options.getString('action', true);
-
-      if (actionType === 'wipe') {
-        const confirmRow = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId(`confirmwipe_${interaction.user.id}`)
-            .setLabel('Confirm Wipe')
-            .setStyle(ButtonStyle.Secondary),
-          new ButtonBuilder()
-            .setCustomId(`cancelwipe_${interaction.user.id}`)
-            .setLabel('Cancel operation')
-            .setStyle(ButtonStyle.Secondary),
-        );
-        return interaction.reply({
-          content: '**Are you sure you want to wipe the complete server roster logs? This is irreversible.**',
-          components: [confirmRow],
-        });
-      }
-
-      // actionType === 'manage'
-      const type = interaction.options.getString('type');
-      const targetUser = interaction.options.getUser('target');
-      const hours = interaction.options.getInteger('hours') ?? 0;
-      const minutes = interaction.options.getInteger('minutes') ?? 0;
-
-      if (!type || !targetUser) {
-        return ephemeral("Error: managing a profile requires choosing a 'type' and a 'target'.");
-      }
-      const modificationSeconds = hours * 3600 + minutes * 60;
-      if (modificationSeconds <= 0) {
-        return ephemeral('Please supply a time value higher than 0.');
-      }
-
-      const db = readDatabase(guildId);
-      const profile = getProfile(db, targetUser.id);
-      if (type === 'add') {
-        profile.totalShiftTime += modificationSeconds;
-      } else {
-        profile.totalShiftTime = Math.max(0, profile.totalShiftTime - modificationSeconds);
-      }
-      writeDatabase(guildId, db);
-
-      const verb = type === 'add' ? 'added' : 'removed';
-      const direction = type === 'add' ? 'to' : 'from';
-      return interaction.reply({
-        content: `Successfully **${verb}** \`${hours} hours, ${minutes} minutes\` ${direction} <@${targetUser.id}>.`,
-        allowedMentions: { parse: [] },
-      });
-    }
-  },
-};
+// Legacy slash command implementation intentionally has no default export.
