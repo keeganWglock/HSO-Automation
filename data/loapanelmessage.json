@@ -1,0 +1,10 @@
+[
+  {
+    "type": 17,
+    "components": [
+      { "type": 10, "content": "## Leave of Absence Panel" },
+      { "type": 14, "spacing": 1 },
+      { "type": 10, "content": "Use this panel to request, manage, or track leave of absence records." }
+    ]
+  }
+]

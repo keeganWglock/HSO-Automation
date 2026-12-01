@@ -1,0 +1,10 @@
+[
+  {
+    "type": 17,
+    "components": [
+      { "type": 10, "content": "## Leave of Absence Approved" },
+      { "type": 14, "spacing": 1 },
+      { "type": 10, "content": "Your Leave of Absence has been approved.\n**Start:** {start}\n**End:** {end}" }
+    ]
+  }
+]

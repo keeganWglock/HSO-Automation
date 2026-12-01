@@ -1,5 +1,6 @@
 import { ActivityType, Events } from 'discord.js';
 import { registerGuildCommands } from '../utils/loader.js';
+import { checkExpiredLoas } from '../commands/loa.js';
 
 export default {
   name: Events.ClientReady,
@@ -48,5 +49,11 @@ export default {
         console.warn(`[READY] Could not fetch members for ${guild.name}: ${error.message}`);
       });
     }
+
+    const loaExpiryCheck = () => {
+      for (const guild of client.guilds.cache.values()) checkExpiredLoas(guild).catch(() => {});
+    };
+    loaExpiryCheck();
+    setInterval(loaExpiryCheck, 60 * 60 * 1000);
   },
 };

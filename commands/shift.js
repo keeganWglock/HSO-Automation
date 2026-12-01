@@ -2,16 +2,21 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ContainerBuilder,
   EmbedBuilder,
   InteractionContextType,
   MessageFlags,
   PermissionFlagsBits,
   SlashCommandBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  TextDisplayBuilder,
 } from 'discord.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATABASE_DIR } from '../utils/paths.js';
 import { getGuildConfig } from '../utils/config.js';
+import { refreshShiftPanel } from './shiftpanel.js';
 
 // Every start / break / end event is logged here as an embed that @-mentions the user.
 const SHIFT_LOG_CHANNEL_ID = '1558763887862747196';
@@ -26,6 +31,8 @@ const SHIFT_BUTTON_ACTIONS = new Set([
   'confirmwipe',
   'cancelwipe',
 ]);
+
+const handledShiftInteractions = new Set();
 
 export function isShiftButton(customId) {
   return SHIFT_BUTTON_ACTIONS.has(customId.split('_')[0]);
@@ -233,20 +240,15 @@ async function sendShiftLog(interaction, log) {
     if (channel.guildId && channel.guildId !== interaction.guildId) return;
 
     const userId = interaction.user.id;
-    const embed = new EmbedBuilder()
-      .setTitle(log.title)
-      .setColor(log.color)
-      .setDescription(`**User:** <@${userId}>`)
-      .addFields(
-        { name: 'Username', value: `<@${userId}> (${interaction.user.username})`, inline: true },
-        { name: 'Time', value: `<t:${Math.floor(Date.now() / 1000)}:F>`, inline: true },
-        ...log.details.map((detail) => ({ ...detail, inline: true })),
-      )
-      .setThumbnail(interaction.user.displayAvatarURL())
-      .setFooter({ text: `User ID: ${userId}` })
-      .setTimestamp();
+    const detailLines = log.details.map((detail) => `**${detail.name}:** ${detail.value}`).join('\n');
+    const container = new ContainerBuilder()
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${log.title}`))
+      .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+      .addTextDisplayComponents(new TextDisplayBuilder().setContent(
+        `**User:** <@${userId}>\n**Username:** ${interaction.user.username}\n**Time:** <t:${Math.floor(Date.now() / 1000)}:F>${detailLines ? `\n${detailLines}` : ''}\n**User ID:** ${userId}`,
+      ));
 
-    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    await channel.send({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
   } catch (error) {
     console.error('[SHIFT LOG] Failed to send shift log:', error);
   }
@@ -258,24 +260,7 @@ async function sendShiftLog(interaction, log) {
 function compileDashboard(profile, userId) {
   const isOnline = profile.currentStatus === 'ONLINE';
   const isBreak = profile.currentStatus === 'BREAK';
-
-  let titleText = "You're Offline";
-  let color = '#efefef';
-  if (isOnline) {
-    titleText = "You're Online";
-    color = '#2ecc71';
-  }
-  if (isBreak) {
-    titleText = "You're on Break";
-    color = '#e67e22';
-  }
-
-  const embed = new EmbedBuilder().setTitle(titleText).setColor(color).setTimestamp();
-
-  if (profile.currentStatus === 'OFFLINE' && profile.lastShiftEnded) {
-    const ago = Math.floor((Date.now() - profile.lastShiftEnded) / 1000);
-    embed.setDescription(`Your last shift ended \`${formatDuration(ago)}\` ago.`);
-  }
+  const titleText = isBreak ? 'Shift Manage - On Break' : isOnline ? 'Shift Manage - Online' : 'Shift Manage - Offline';
 
   let liveShiftSeconds = profile.totalShiftTime;
   let liveBreakSeconds = profile.totalBreakTime;
@@ -285,49 +270,59 @@ function compileDashboard(profile, userId) {
     liveBreakSeconds += secondsBetween(profile.currentBreakStart, Date.now());
   }
 
-  embed.addFields(
-    { name: 'Total Shift Time', value: `\`${formatDuration(liveShiftSeconds)}\``, inline: true },
-    { name: 'Total Break Time', value: `\`${formatDuration(liveBreakSeconds)}\``, inline: true },
-  );
+  const lines = [
+    `**Status:** ${profile.currentStatus}`,
+    `**Total Shift Time:** \`${formatDuration(liveShiftSeconds)}\``,
+    `**Total Break Time:** \`${formatDuration(liveBreakSeconds)}\``,
+  ];
 
-  if (isOnline && profile.currentShiftStart) {
-    embed.addFields({ name: 'Online Since', value: `\`${formatTime(profile.currentShiftStart)}\``, inline: false });
+  if (profile.currentStatus === 'OFFLINE' && profile.lastShiftEnded) {
+    const ago = Math.floor((Date.now() - profile.lastShiftEnded) / 1000);
+    lines.push(`**Last Shift:** Ended ${formatDuration(ago)} ago`);
+  } else if (isOnline && profile.currentShiftStart) {
+    lines.push(`**Online Since:** ${formatTime(profile.currentShiftStart)}`);
   } else if (isBreak && profile.currentBreakStart) {
-    embed.addFields({ name: 'On Break Since', value: `\`${formatTime(profile.currentBreakStart)}\``, inline: false });
+    lines.push(`**On Break Since:** ${formatTime(profile.currentBreakStart)}`);
   }
 
   if (profile.recentShifts.length > 0) {
-    embed.addFields({
-      name: `Recent Shifts [${profile.recentShifts.length}]`,
-      value: profile.recentShifts.map((entry) => `\`${entry}\``).join('\n'),
-      inline: false,
-    });
+    lines.push(`**Recent Shifts:**\n${profile.recentShifts.map((entry) => `\`${entry}\``).join('\n')}`);
+  } else {
+    lines.push('**Recent Shifts:** None');
   }
 
   const row = new ActionRowBuilder();
   if (profile.currentStatus === 'OFFLINE') {
+    row.addComponents(new ButtonBuilder().setCustomId(`startshift_${userId}`).setLabel('Start Shift').setStyle(ButtonStyle.Secondary));
+  } else if (isOnline) {
     row.addComponents(
-      new ButtonBuilder().setCustomId(`startshift_${userId}`).setLabel('Start Shift').setStyle(ButtonStyle.Danger),
-    );
-  } else if (profile.currentStatus === 'ONLINE') {
-    row.addComponents(
-      new ButtonBuilder().setCustomId(`endshift_${userId}`).setLabel('End Shift').setStyle(ButtonStyle.Danger),
-      new ButtonBuilder().setCustomId(`startbreak_${userId}`).setLabel('Start Break').setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(`endshift_${userId}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`startbreak_${userId}`).setLabel('Start Break').setStyle(ButtonStyle.Secondary),
     );
   } else {
     row.addComponents(
-      new ButtonBuilder().setCustomId(`endshift_${userId}`).setLabel('End Shift').setStyle(ButtonStyle.Danger),
-      new ButtonBuilder().setCustomId(`endbreak_${userId}`).setLabel('End Break').setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(`endshift_${userId}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(`endbreak_${userId}`).setLabel('End Break').setStyle(ButtonStyle.Secondary),
     );
   }
 
-  return { embeds: [embed], components: [row] };
+  const container = new ContainerBuilder()
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${titleText}`))
+    .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join('\n')))
+    .addActionRowComponents(row);
+
+  return { components: [container], flags: MessageFlags.IsComponentsV2 };
 }
 
 // ---------------------------------------------------------------------------
 // Buttons
 // ---------------------------------------------------------------------------
 export async function handleButton(interaction) {
+  if (handledShiftInteractions.has(interaction.id)) return;
+  handledShiftInteractions.add(interaction.id);
+  setTimeout(() => handledShiftInteractions.delete(interaction.id), 60_000);
+
   const [action, userId] = interaction.customId.split('_');
   const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
 
@@ -347,11 +342,11 @@ export async function handleButton(interaction) {
       return ephemeral('You lack permissions to confirm this administrative wipe operation.');
     }
     if (action === 'cancelwipe') {
-      return interaction.update({ content: '❌ **Administrative roster wipe aborted safely.**', embeds: [], components: [] });
+      return interaction.update({ content: '**Administrative roster wipe aborted safely.**', embeds: [], components: [] });
     }
     writeDatabase(interaction.guildId, {});
     return interaction.update({
-      content: '✅ **Roster wipe completely executed. All database entries cleared.**',
+      content: '**Roster wipe completely executed. All database entries cleared.**',
       embeds: [],
       components: [],
     });
@@ -367,9 +362,21 @@ export async function handleButton(interaction) {
   const db = readDatabase(interaction.guildId);
   const profile = getProfile(db, userId);
   const result = applyAction(profile, action, Date.now());
-  if (result) writeDatabase(interaction.guildId, db);
+  if (result) {
+    writeDatabase(interaction.guildId, db);
+    await refreshShiftPanel(interaction.client, interaction.guildId);
+  }
 
-  await interaction.update(compileDashboard(profile, userId));
+  const dashboard = compileDashboard(profile, userId);
+  try {
+    if (!interaction.replied && !interaction.deferred) {
+      await interaction.update(dashboard);
+    } else {
+      await interaction.editReply(dashboard);
+    }
+  } catch (error) {
+    if (error?.code !== 40060) throw error;
+  }
   if (!result) return; // stale button - the dashboard was just refreshed
 
   if (config.onDutyRoleID) {
@@ -475,7 +482,7 @@ export default {
       if (description.length > 4000) description = `${description.slice(0, 3990)}\n…`;
 
       const activeEmbed = new EmbedBuilder()
-        .setTitle('🚨 Active Personnel Shift Log')
+        .setTitle('Active Personnel Shift Log')
         .setDescription(description)
         .setColor('#0099ff')
         .setTimestamp();
@@ -517,18 +524,13 @@ export default {
       const lines = [];
       let length = 0;
       let shown = 0;
-      for (const row of rows) {
+      for (let index = 0; index < rows.length; index++) {
+        const row = rows[index];
         const duration = formatDuration(row.totalSeconds);
-        let line;
-        if (row.requiredSeconds > 0) {
-          const quota = formatDuration(row.requiredSeconds);
-          line =
-            row.totalSeconds >= row.requiredSeconds
-              ? `<@${row.id}> - ${duration} - ✅ Met \`${quota} required\``
-              : `<@${row.id}> - ${duration} - ❌ Missing \`${quota} required\``;
-        } else {
-          line = `<@${row.id}> - ${duration} - No Quota Configured`;
-        }
+        const marker = row.requiredSeconds
+          ? (row.totalSeconds >= row.requiredSeconds ? '✅' : '❌')
+          : '•';
+        const line = `${index + 1}. ${marker} <@${row.id}> - ${duration}`;
         if (length + line.length + 1 > 3900) break;
         lines.push(line);
         length += line.length + 1;
@@ -537,7 +539,7 @@ export default {
       if (shown < rows.length) lines.push(`…and ${rows.length - shown} more`);
 
       const lbEmbed = new EmbedBuilder()
-        .setTitle('📋 Leaderboard: Activity Quotas')
+        .setTitle('Leaderboard: Activity Quotas')
         .setDescription(lines.join('\n'))
         .setColor('#ffcc00')
         .setFooter({ text: 'HCSO Automations' })
@@ -558,14 +560,14 @@ export default {
           new ButtonBuilder()
             .setCustomId(`confirmwipe_${interaction.user.id}`)
             .setLabel('Confirm Wipe')
-            .setStyle(ButtonStyle.Danger),
+            .setStyle(ButtonStyle.Secondary),
           new ButtonBuilder()
             .setCustomId(`cancelwipe_${interaction.user.id}`)
             .setLabel('Cancel operation')
             .setStyle(ButtonStyle.Secondary),
         );
         return interaction.reply({
-          content: '⚠️ **Are you sure you want to wipe the complete server roster logs? This is irreversible.**',
+          content: '**Are you sure you want to wipe the complete server roster logs? This is irreversible.**',
           components: [confirmRow],
         });
       }
@@ -596,7 +598,7 @@ export default {
       const verb = type === 'add' ? 'added' : 'removed';
       const direction = type === 'add' ? 'to' : 'from';
       return interaction.reply({
-        content: `✅ Successfully **${verb}** \`${hours} hours, ${minutes} minutes\` ${direction} <@${targetUser.id}>.`,
+        content: `Successfully **${verb}** \`${hours} hours, ${minutes} minutes\` ${direction} <@${targetUser.id}>.`,
         allowedMentions: { parse: [] },
       });
     }

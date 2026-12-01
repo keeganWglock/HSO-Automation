@@ -1,0 +1,10 @@
+[
+  {
+    "type": 17,
+    "components": [
+      { "type": 10, "content": "## HCSO Shift Panel" },
+      { "type": 14, "spacing": 1 },
+      { "type": 10, "content": "**Total Calculated Shift Time:** {totalShiftTime}" }
+    ]
+  }
+]

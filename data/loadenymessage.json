@@ -1,0 +1,10 @@
+[
+  {
+    "type": 17,
+    "components": [
+      { "type": 10, "content": "## Leave of Absence Denied" },
+      { "type": 14, "spacing": 1 },
+      { "type": 10, "content": "Your Leave of Absence request was denied.\n**Denied By:** {deniedby}\n**Reason:** {reason}" }
+    ]
+  }
+]
