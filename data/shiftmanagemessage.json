@@ -1,0 +1,57 @@
+{
+  "flags": 32768,
+  "components": [
+    {
+      "type": 17,
+      "components": [
+        {
+          "type": 12,
+          "items": [
+            {
+              "media": {
+                "url": "https://media.discordapp.net/attachments/1563753564512329735/1577425168555446352/HCSO_Shift_Panel.png?ex=6b10832b&is=6b0f31ab&hm=3e7a82a5c282a1c446498fb615d749334d20b0f971fdf36c91dfaa298dc5113e&format=webp&quality=lossless"
+              }
+            }
+          ]
+        },
+        {
+          "type": 14,
+          "spacing": 2
+        },
+        {
+          "type": 10,
+          "content": "# {status}"
+        },
+        {
+          "type": 14,
+          "spacing": 1
+        },
+        {
+          "type": 10,
+          "content": "Total Shift Time:  {shiftTime}\nTotal Break Time: {breakTime}"
+        },
+        {
+          "type": 14
+        },
+        {
+          "type": 10,
+          "content": "{recentShifts}"
+        },
+        {
+          "type": 14,
+          "spacing": 2
+        },
+        {
+          "type": 12,
+          "items": [
+            {
+              "media": {
+                "url": "https://media.discordapp.net/attachments/1563753564512329735/1564434601298890862/HCSO_Footer.png?ex=6b100e02&is=6b0ebc82&hm=bb03d91de30ac132d74641def7da3f842be39e5fd19bed18cb88bb7fae5b837b&format=webp&quality=lossless&width=768&height=46"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

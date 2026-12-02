@@ -45,8 +45,8 @@ export default {
         else if (isCareersInteraction(interaction.customId)) await handleCareersButton(interaction);
         else if (isTrInteraction(interaction.customId)) await handleTrButton(interaction);
         else if (isInfoInteraction(interaction.customId)) await handleInfoButton(interaction);
-        else if (isShiftButton(interaction.customId)) await handleShiftButton(interaction);
         else if (isShiftPanelInteraction(interaction.customId)) await handleShiftPanelInteraction(interaction);
+        else if (isShiftButton(interaction.customId)) await handleShiftButton(interaction);
         else if (isLoaInteraction(interaction.customId)) await handleLoaInteraction(interaction);
       } else if (interaction.isModalSubmit()) {
         if (isFeedbackInteraction(interaction.customId)) await handleFeedbackModal(interaction);

@@ -319,10 +319,6 @@ function compileDashboard(profile, userId) {
 // Buttons
 // ---------------------------------------------------------------------------
 export async function handleButton(interaction) {
-  if (handledShiftInteractions.has(interaction.id)) return;
-  handledShiftInteractions.add(interaction.id);
-  setTimeout(() => handledShiftInteractions.delete(interaction.id), 60_000);
-
   const [action, userId] = interaction.customId.split('_');
   const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
 
@@ -358,33 +354,158 @@ export async function handleButton(interaction) {
   }
 
   try {
-    await interaction.deferUpdate();
+    const db = readDatabase(interaction.guildId);
+    const profile = getProfile(db, userId);
+    const result = applyAction(profile, action, Date.now());
+
+    if (result) writeDatabase(interaction.guildId, db);
+
+    const dashboard = compileDashboard(profile, userId);
+    await interaction.update(dashboard);
+
+    if (!result) return;
+
+    if (config.onDutyRoleID) {
+      try {
+        if (result.role === 'add') await interaction.member.roles.add(config.onDutyRoleID);
+        else await interaction.member.roles.remove(config.onDutyRoleID);
+      } catch (error) {
+        console.warn(`[SHIFT] Could not update the on-duty role for ${userId}: ${error.message}`);
+      }
+    }
+
+    await refreshShiftPanel(interaction.client, interaction.guildId);
+    await sendShiftLog(interaction, result.log);
   } catch (error) {
     if (error?.code === 40060) return;
     throw error;
   }
-
-  const db = readDatabase(interaction.guildId);
-  const profile = getProfile(db, userId);
-  const result = applyAction(profile, action, Date.now());
-  if (result) writeDatabase(interaction.guildId, db);
-
-  const dashboard = compileDashboard(profile, userId);
-  await interaction.editReply(dashboard);
-  if (result) await refreshShiftPanel(interaction.client, interaction.guildId);
-
-  if (config.onDutyRoleID) {
-    try {
-      if (result.role === 'add') await interaction.member.roles.add(config.onDutyRoleID);
-      else await interaction.member.roles.remove(config.onDutyRoleID);
-    } catch (error) {
-      console.warn(`[SHIFT] Could not update the on-duty role for ${userId}: ${error.message}`);
-    }
-  }
-  await sendShiftLog(interaction, result.log);
 }
 
 // ---------------------------------------------------------------------------
 // Slash command
 // ---------------------------------------------------------------------------
 // Legacy slash command implementation intentionally has no default export.
+export default {
+  data: new SlashCommandBuilder()
+    .setName('shift')
+    .setDescription('Shift tracking system')
+    .setContexts(InteractionContextType.Guild)
+    .addSubcommand((sub) => sub.setName('manage').setDescription('Open your shift dashboard'))
+    .addSubcommand((sub) => sub.setName('active').setDescription('View active personnel'))
+    .addSubcommand((sub) => sub.setName('leaderboard').setDescription('View the shift leaderboard'))
+    .addSubcommand((sub) => sub
+      .setName('admin')
+      .setDescription('Manage shift records')
+      .addStringOption((opt) => opt.setName('action').setDescription('Administrative action').setRequired(true).addChoices(
+        { name: 'wipe', value: 'wipe' },
+        { name: 'manage', value: 'manage' },
+      ))
+      .addStringOption((opt) => opt.setName('type').setDescription('Time modification type').setRequired(false).addChoices(
+        { name: 'add time', value: 'add' },
+        { name: 'remove time', value: 'remove' },
+      ))
+      .addUserOption((opt) => opt.setName('target').setDescription('Member to modify').setRequired(false))
+      .addIntegerOption((opt) => opt.setName('hours').setDescription('Hours').setRequired(false).setMinValue(0))
+      .addIntegerOption((opt) => opt.setName('minutes').setDescription('Minutes').setRequired(false).setMinValue(0))),
+
+  async execute(interaction) {
+    const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+    if (!interaction.inGuild()) return ephemeral('This command can only be used in a server.');
+
+    await refreshMemberRoleCache(interaction.guild, interaction.user.id);
+    const config = getGuildConfig(interaction.guildId);
+    if (!config) return ephemeral('This server is not configured.');
+
+    const subcommand = interaction.options.getSubcommand();
+
+    if (subcommand === 'manage') {
+      if (!hasRequiredRoleOrPermission(interaction.member, config.requiredManageRoleID)) {
+        return ephemeral('You do not have permission to manage shifts.');
+      }
+      const db = readDatabase(interaction.guildId);
+      const profile = getProfile(db, interaction.user.id);
+      writeDatabase(interaction.guildId, db);
+      return interaction.reply(compileDashboard(profile, interaction.user.id));
+    }
+
+    if (subcommand === 'active') {
+      const db = readDatabase(interaction.guildId);
+      const now = Date.now();
+      const lines = [];
+      for (const userId of Object.keys(db)) {
+        const profile = getProfile(db, userId);
+        if (profile.currentStatus !== 'ONLINE' && profile.currentStatus !== 'BREAK') continue;
+        let sessionSeconds = profile.sessionSeconds;
+        if (profile.currentStatus === 'ONLINE' && profile.currentShiftStart) {
+          sessionSeconds += secondsBetween(profile.currentShiftStart, now);
+        }
+        lines.push(`${profile.currentStatus === 'BREAK' ? '❌' : '✅'} <@${userId}> - ${formatDuration(sessionSeconds)}`);
+      }
+      const container = new ContainerBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent('## Active Personnel'))
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.length ? lines.join('\n') : 'No personnel are currently active.'));
+      return interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
+    }
+
+    if (subcommand === 'leaderboard') {
+      await interaction.guild.members.fetch().catch(() => null);
+      const role = await interaction.guild.roles.fetch(config.leaderboardRoleID).catch(() => null);
+      const members = role ? [...role.members.values()] : [];
+      const db = readDatabase(interaction.guildId);
+      const rows = members.map((member) => {
+        let requiredSeconds = 0;
+        for (const [roleId, quotaSeconds] of Object.entries(config.quotas ?? {})) {
+          if (member.roles.cache.has(roleId)) {
+            requiredSeconds = quotaSeconds;
+            break;
+          }
+        }
+        return { id: member.id, totalSeconds: db[member.id]?.totalShiftTime ?? 0, requiredSeconds };
+      }).sort((a, b) => b.totalSeconds - a.totalSeconds);
+
+      const lines = rows.map((row, index) => {
+        const marker = row.requiredSeconds ? (row.totalSeconds >= row.requiredSeconds ? '✅' : '❌') : '•';
+        return `${index + 1}. ${marker} <@${row.id}> - ${formatDuration(row.totalSeconds)}`;
+      });
+      const container = new ContainerBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent('## Shift Leaderboard'))
+        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.length ? lines.join('\n').slice(0, 4000) : 'No members are configured.'));
+      return interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2, allowedMentions: { parse: [] } });
+    }
+
+    if (subcommand === 'admin') {
+      if (!hasRequiredRoleOrPermission(interaction.member, config.requiredAdminRoleID)) {
+        return ephemeral('You do not have permission to use shift administration.');
+      }
+
+      const actionType = interaction.options.getString('action', true);
+      if (actionType === 'wipe') {
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`confirmwipe_${interaction.user.id}`).setLabel('Confirm Wipe').setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId(`cancelwipe_${interaction.user.id}`).setLabel('Cancel').setStyle(ButtonStyle.Secondary),
+        );
+        const container = new ContainerBuilder()
+          .addTextDisplayComponents(new TextDisplayBuilder().setContent('## Confirm Shift Roster Wipe'))
+          .addTextDisplayComponents(new TextDisplayBuilder().setContent('This will clear every member shift record.'))
+          .addActionRowComponents(row);
+        return interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+      }
+
+      const type = interaction.options.getString('type');
+      const target = interaction.options.getUser('target');
+      const seconds = ((interaction.options.getInteger('hours') ?? 0) * 3600) + ((interaction.options.getInteger('minutes') ?? 0) * 60);
+      if (!type || !target) return ephemeral('Choose both a modification type and target member.');
+      if (seconds <= 0) return ephemeral('Enter a time greater than zero.');
+
+      const db = readDatabase(interaction.guildId);
+      const profile = getProfile(db, target.id);
+      profile.totalShiftTime = type === 'add' ? profile.totalShiftTime + seconds : Math.max(0, profile.totalShiftTime - seconds);
+      writeDatabase(interaction.guildId, db);
+      await refreshShiftPanel(interaction.client, interaction.guildId);
+      return ephemeral(`${type === 'add' ? 'Added' : 'Removed'} ${formatDuration(seconds)} ${type === 'add' ? 'to' : 'from'} <@${target.id}>.`);
+    }
+  },
+};

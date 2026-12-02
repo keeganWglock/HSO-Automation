@@ -21,16 +21,46 @@ import { getGuildConfig } from '../utils/config.js';
 import { loadTemplate } from '../utils/components.js';
 
 export const SHIFT_PANEL_FILE = 'shiftpanelmessage.json';
-const panelStatePath = (guildId) => path.join(DATABASE_DIR, `shiftpanel-${guildId}.json`);
+export const SHIFT_MANAGE_FILE = 'shiftmanagemessage.json';
 
-export function isShiftPanelInteraction(customId) {
-  return customId.startsWith('shiftpanel:');
+function walkTemplate(nodes, visit) {
+  for (const node of nodes ?? []) {
+    if (!node || typeof node !== 'object') continue;
+    visit(node);
+    if (Array.isArray(node.components)) walkTemplate(node.components, visit);
+  }
 }
 
-function dbPath(guildId) { return path.join(DATABASE_DIR, `${guildId}.json`); }
-function readDb(guildId) {
-  try { return JSON.parse(fs.readFileSync(dbPath(guildId), 'utf8')); } catch { return {}; }
+function fillTemplateValues(components, values) {
+  const copy = structuredClone(components);
+  walkTemplate(copy, (node) => {
+    if (node.type === 10 && typeof node.content === 'string') {
+      for (const [key, value] of Object.entries(values)) node.content = node.content.replaceAll(`{${key}}`, String(value));
+    }
+  });
+  return copy;
 }
+
+function ensureManageButtons(components, profile, userId) {
+  const json = JSON.stringify(components);
+  if (json.includes('startshift_') || json.includes('endshift_') || json.includes('startbreak_') || json.includes('endbreak_')) return components;
+  const row = { type: 1, components:
+    profile.currentStatus === 'OFFLINE'
+      ? [{ type: 2, style: 2, label: 'Start Shift', custom_id: `startshift_${userId}` }]
+      : profile.currentStatus === 'ONLINE'
+        ? [{ type: 2, style: 2, label: 'End Shift', custom_id: `endshift_${userId}` }, { type: 2, style: 2, label: 'Start Break', custom_id: `startbreak_${userId}` }]
+        : [{ type: 2, style: 2, label: 'End Shift', custom_id: `endshift_${userId}` }, { type: 2, style: 2, label: 'End Break', custom_id: `endbreak_${userId}` }] };
+  const container = components.find((node) => node?.type === 17);
+  if (container) {
+    const footerIndex = container.components.findLastIndex((node) => node?.type === 12);
+    if (footerIndex >= 0) container.components.splice(footerIndex, 0, row);
+    else container.components.push(row);
+  } else {
+    components.push(row);
+  }
+  return components;
+}
+
 function duration(seconds) {
   seconds = Math.max(0, Math.floor(Number(seconds) || 0));
   const h = Math.floor(seconds / 3600);
@@ -135,6 +165,27 @@ function buildTimeModal(type, userId) {
         .setRequired(true)));
 }
 
+const dbPath = (guildId) => path.join(DATABASE_DIR, `${guildId}.json`);
+const panelStatePath = (guildId) => path.join(DATABASE_DIR, `shiftpanel-${guildId}.json`);
+
+function readDb(guildId) {
+  fs.mkdirSync(DATABASE_DIR, { recursive: true });
+  const filePath = dbPath(guildId);
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return raw.trim() ? JSON.parse(raw) : {};
+  } catch (error) {
+    console.error(`[SHIFT PANEL DB] Failed to read ${filePath}:`, error);
+    return {};
+  }
+}
+
+function writeDb(guildId, data) {
+  fs.mkdirSync(DATABASE_DIR, { recursive: true });
+  fs.writeFileSync(dbPath(guildId), JSON.stringify(data, null, 2));
+}
+
 export async function handleShiftPanelButton(interaction) {
   if (!interaction.inGuild()) return;
   const config = getGuildConfig(interaction.guildId);
@@ -184,35 +235,19 @@ export async function handleShiftPanelInteraction(interaction) {
           ? 'Currently on break'
           : 'Currently on shift';
 
-      const container = new ContainerBuilder()
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent('## Shift Manage'))
-        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`**Status**\n${statusText}`))
-        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(`**Shift Time**\n${duration(liveShiftSeconds)}\n\n**Break Time**\n${duration(liveBreakSeconds)}`))
-        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small))
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(
-          `**Recent Shifts**\n${profile.recentShifts?.length ? profile.recentShifts.join('\n') : 'No recent shifts'}`,
-        ))
-        .addSeparatorComponents(new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small));
-
-      const row = new ActionRowBuilder();
-      if (profile.currentStatus === 'OFFLINE') {
-        row.addComponents(new ButtonBuilder().setCustomId(`startshift_${interaction.user.id}`).setLabel('Start Shift').setStyle(ButtonStyle.Secondary));
-      } else if (profile.currentStatus === 'ONLINE') {
-        row.addComponents(
-          new ButtonBuilder().setCustomId(`endshift_${interaction.user.id}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
-          new ButtonBuilder().setCustomId(`startbreak_${interaction.user.id}`).setLabel('Start Break').setStyle(ButtonStyle.Secondary),
-        );
-      } else {
-        row.addComponents(
-          new ButtonBuilder().setCustomId(`endshift_${interaction.user.id}`).setLabel('End Shift').setStyle(ButtonStyle.Secondary),
-          new ButtonBuilder().setCustomId(`endbreak_${interaction.user.id}`).setLabel('End Break').setStyle(ButtonStyle.Secondary),
-        );
+      let components;
+      try {
+        components = fillTemplateValues(await loadTemplate(SHIFT_MANAGE_FILE), {
+          status: statusText,
+          shiftTime: duration(liveShiftSeconds),
+          breakTime: duration(liveBreakSeconds),
+          recentShifts: profile.recentShifts?.length ? profile.recentShifts.join('\n') : 'No recent shifts',
+        });
+      } catch (error) {
+        return interaction.reply({ content: `Couldn't load ${SHIFT_MANAGE_FILE}: ${error.message}`, flags: MessageFlags.Ephemeral });
       }
-      container.addActionRowComponents(row);
-
-      return interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
+      components = ensureManageButtons(components, profile, interaction.user.id);
+      return interaction.reply({ components, flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral });
     }
     if (interaction.customId === 'shiftpanel:leaderboard') return leaderboard(interaction);
     if (interaction.customId === 'shiftpanel:admin') {
